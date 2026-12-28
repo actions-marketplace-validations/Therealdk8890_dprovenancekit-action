@@ -6,22 +6,34 @@ single comment on the PR (found via a hidden marker) using ``$GITHUB_TOKEN``. Re
 the same comment in place instead of stacking new ones.
 
 On a fork PR the ``GITHUB_TOKEN`` is read-only, so posting is skipped with a notice rather
-than failing the job. Standard library only (``urllib``), matching ``server/dprov_gate.py``.
+than failing the job. Standard library only (``urllib``).
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import sys
-import urllib.error
-import urllib.request
 
-# Hidden HTML marker that identifies our comment so re-runs update it in place.
+from github_comment import github_api, upsert_sticky_comment
+
 _MARKER = "<!-- dprovenancekit-regression-gate -->"
-
-# Per-step change kinds worth surfacing, in a stable display order.
 _CHANGE_ORDER = ("removed", "added", "reordered", "ambiguous")
+_MARKDOWN_META = re.compile(r"([\\`*_{}\[\]()#+.!|>~-])")
+
+
+def _cell(value):
+    """Render trace-derived values as inert Markdown table-cell content."""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return html.escape(text, quote=True).replace("|", "&#124;").replace("`", "&#96;")
+
+
+def _safe_inline(value):
+    """Escape trace-derived prose so it cannot add Markdown structure or HTML."""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return _MARKDOWN_META.sub(r"\\\1", html.escape(text, quote=True))
 
 
 def render_comment(report):
@@ -38,46 +50,59 @@ def render_comment(report):
         "",
         badge,
         "",
-        f"- **Severity:** {level} (strength {strength:.2f}); "
-        f"max allowed: {report.get('max_regression_level', 'none')}",
+        f"- **Severity:** {_cell(level)} (strength {strength:.2f}); "
+        f"max allowed: {_cell(report.get('max_regression_level', 'none'))}",
         f"- **Fingerprint:** {'match' if fp_match else 'differs'}",
     ]
 
-    changes = report.get("steps_by_change") or {}
-    rows = [(kind, changes[kind]) for kind in _CHANGE_ORDER if changes.get(kind)]
-    if rows:
-        lines += ["", "| change | steps |", "| --- | --- |"]
-        lines += [f"| {kind} | {', '.join(steps)} |" for kind, steps in rows]
+    intelligence = report.get("regression_intelligence")
+    if intelligence:
+        counts = intelligence.get("counts") or {}
+        lines += [
+            "",
+            "### Regression Intelligence v1",
+            "",
+            f"- **Divergences:** {counts.get('divergence', 0)}",
+            f"- **Accepted equivalences:** {counts.get('informational', 0)}",
+            f"- **Review required:** {'yes' if intelligence.get('review_required') else 'no'}",
+        ]
+        findings = intelligence.get("findings") or []
+        if findings:
+            lines += ["", "| reason code | step | disposition |", "| --- | --- | --- |"]
+            lines += [
+                f"| `{_cell(item.get('reason_code', ''))}` | "
+                f"{_cell(item.get('step_identifier', ''))} | "
+                f"{_cell(item.get('disposition', ''))} |"
+                for item in findings
+            ]
+        else:
+            lines.append("- No per-step findings.")
     else:
-        lines.append("- No per-step changes (all exact matches).")
+        changes = report.get("steps_by_change") or {}
+        rows = [(kind, changes[kind]) for kind in _CHANGE_ORDER if changes.get(kind)]
+        if rows:
+            lines += ["", "| change | steps |", "| --- | --- |"]
+            lines += [
+                f"| {kind} | {', '.join(_cell(step) for step in steps)} |"
+                for kind, steps in rows
+            ]
+        else:
+            lines.append("- No per-step changes (all exact matches).")
 
     reasoning = report.get("reasoning")
     if reasoning:
-        lines += ["", f"_{reasoning}_"]
-        
+        lines += ["", _safe_inline(reasoning)]
+
     viewer_url = report.get("viewer_url")
     if viewer_url:
-        lines += ["", f"[🔍 View full regression trace in DProvenance Cloud]({viewer_url})"]
-        
+        # Treat the URL as plain escaped text rather than interpolating it into Markdown.
+        lines += ["", f"Viewer URL: {_cell(viewer_url)}"]
+
     return "\n".join(lines)
 
 
 def _api(method, url, token, payload=None):
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "User-Agent": "dprovenancekit-regression-gate",
-        },
-    )
-    with urllib.request.urlopen(req) as resp:
-        body = resp.read()
-        return resp.status, (json.loads(body) if body else None)
+    return github_api(method, url, token, payload, user_agent="dprovenancekit-regression-gate")
 
 
 def post_comment(report, env, api=_api):
@@ -86,44 +111,7 @@ def post_comment(report, env, api=_api):
     Returns the PR number on success, or ``None`` when posting was skipped (no token, not a
     pull_request event, or insufficient permissions).
     """
-    body = render_comment(report)
-    token = env.get("GITHUB_TOKEN")
-    event_path = env.get("GITHUB_EVENT_PATH")
-    repo = env.get("GITHUB_REPOSITORY")
-    api_url = env.get("GITHUB_API_URL", "https://api.github.com")
-
-    if not token or not event_path or not repo:
-        print("dprovenancekit: no token / event context; comment body follows:\n" + body)
-        return None
-
-    with open(event_path, encoding="utf-8") as fh:
-        event = json.load(fh)
-    pr = (event.get("pull_request") or {}).get("number") or event.get("number")
-    if not pr:
-        print("dprovenancekit: not a pull_request event; skipping comment")
-        return None
-
-    comments_url = f"{api_url}/repos/{repo}/issues/{pr}/comments?per_page=100"
-    post_url = f"{api_url}/repos/{repo}/issues/{pr}/comments"
-    try:
-        _, comments = api("GET", comments_url, token)
-        existing = next(
-            (c for c in (comments or []) if _MARKER in (c.get("body") or "")), None
-        )
-        if existing:
-            api("PATCH", f"{api_url}/repos/{repo}/issues/comments/{existing['id']}", token, {"body": body})
-        else:
-            api("POST", post_url, token, {"body": body})
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403, 404):
-            print(
-                "dprovenancekit: insufficient permissions to comment "
-                "(fork PR token is read-only?); skipping",
-                file=sys.stderr,
-            )
-            return None
-        raise
-    return pr
+    return upsert_sticky_comment(render_comment(report), _MARKER, env, api)
 
 
 def main(env=None):
@@ -132,10 +120,17 @@ def main(env=None):
     if not raw:
         print("error: DPROV_REPORT_JSON is empty", file=sys.stderr)
         return 1
-    post_comment(json.loads(raw), env)
+    try:
+        report = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"error: DPROV_REPORT_JSON is not valid JSON: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(report, dict):
+        print("error: DPROV_REPORT_JSON must be a JSON object", file=sys.stderr)
+        return 1
+    post_comment(report, env)
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

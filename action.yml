@@ -1,13 +1,34 @@
 name: "DProvenanceKit regression gate"
-description: "Fail a pull request when an agent's reasoning regresses against a golden run, and comment the diff."
+description: "Fail a pull request when an agent's instrumented decision path regresses, or when a VerificationReceipt is incomplete/tampered."
 branding:
   icon: "git-pull-request"
   color: "purple"
 
 inputs:
+  gate-mode:
+    description: "Which gate to run: path (decision-path regression, default) | receipt (Verification Receipt CI gate)."
+    required: false
+    default: "path"
+  receipt-path:
+    description: "Path to a VerificationReceipt JSON document. Required when gate-mode=receipt."
+    required: false
+    default: ""
+  invariant-path:
+    description: "Path to a VerificationInvariant JSON document. Defaults to the vendored claim-path-v1 fixture."
+    required: false
+    default: ""
+  fail-on-receipt-statuses:
+    description: "Comma-separated receipt statuses that fail the job (receipt mode). Default: incomplete,tampered."
+    required: false
+    default: "incomplete,tampered"
+  fail-on-receipt:
+    description: "Fail the job when the receipt status is in fail-on-receipt-statuses (true | false)."
+    required: false
+    default: "true"
   db-path:
-    description: "Path to the SQLite trace database containing both runs."
-    required: true
+    description: "Path to the SQLite trace database containing both runs. Required when gate-mode=path."
+    required: false
+    default: ""
   golden-db:
     description: "SQLite db holding the golden run, if separate from db-path (e.g. a restored baseline)."
     required: false
@@ -57,27 +78,27 @@ inputs:
     required: false
     default: "false"
   install-spec:
-    description: "pip requirement to install the gate from (e.g. 'dprovenancekit', 'dprovenancekit==0.2.0', or a VCS URL)."
+    description: "pip requirement to install the gate from. Default is pinned to the released gate package; override only for deliberate upgrades or VCS installs."
     required: false
-    default: "dprovenancekit"
+    default: "dprovenancekit==0.11.0"
   python-version:
     description: "Python version to set up."
     required: false
     default: "3.x"
   cloud-mode:
-    description: "Whether to ingest traces to DProvenance Cloud ('off', 'optional', 'required'). 'required' fails the action if ingestion fails."
+    description: "Customer BYO cloud ingest only ('off', 'optional', 'required'). There is no DProvenanceKit-hosted service. Default 'off'. When enabled, cloud-url is required (fail closed if missing)."
     required: false
     default: "off"
   cloud-url:
-    description: "DProvenance Cloud base URL."
+    description: "Customer-supplied cloud base URL (BYO). Required when cloud-mode is optional or required. No default host — there is no DProvenanceKit-hosted API."
     required: false
-    default: "https://api.dprovenance.dev"
+    default: ""
   cloud-api-key:
-    description: "API Key for ingestion."
+    description: "API key for customer BYO cloud ingestion (unused when cloud-mode=off)."
     required: false
     default: ""
   project-id:
-    description: "Project ID for the cloud trace."
+    description: "Project ID for customer BYO cloud ingest (unused when cloud-mode=off)."
     required: false
     default: ""
   promote-baseline:
@@ -94,7 +115,7 @@ inputs:
     required: false
     default: "[]"
   artifact-paths:
-    description: "JSON array of paths to upload to DProvenance Cloud."
+    description: "JSON array of paths to upload to the customer BYO cloud endpoint (unused when cloud-mode=off)."
     required: false
     default: "[]"
   upload-trace-database:
@@ -108,40 +129,82 @@ inputs:
 
 outputs:
   passed:
-    description: "true when no regression was detected, false otherwise."
-    value: ${{ steps.gate.outputs.passed }}
+    description: "true when the active gate passed, false otherwise."
+    value: ${{ steps.gate.outputs.passed || steps.receipt.outputs.passed }}
   regression-level:
-    description: "Engine-assessed severity: none | low | medium | high."
-    value: ${{ steps.gate.outputs.regression-level }}
+    description: "Engine-assessed severity: none | low | medium | high (path mode)."
+    value: ${{ steps.gate.outputs.regression-level || steps.receipt.outputs.regression-level || 'none' }}
   summary:
     description: "Human-readable gate summary."
-    value: ${{ steps.gate.outputs.summary }}
+    value: ${{ steps.gate.outputs.summary || steps.receipt.outputs.summary }}
   report-json:
     description: "Full gate report as a JSON string."
-    value: ${{ steps.gate.outputs.report-json }}
+    value: ${{ steps.gate.outputs.report-json || steps.receipt.outputs.report-json }}
+  finding-count:
+    description: "Number of divergence findings in path mode; excludes accepted equivalences."
+    value: ${{ steps.gate.outputs.finding-count || '0' }}
+  findings-json:
+    description: "Versioned Regression Intelligence v1 findings and reason codes (path mode)."
+    value: ${{ steps.gate.outputs.findings-json || '{}' }}
   anomaly-count:
     description: "Number of anomalies the rules fired on (0 when anomaly-rules is unset)."
     value: "${{ steps.anomalies.outputs.anomaly-count || '0' }}"
   anomalies-json:
     description: "Anomaly findings as a JSON string ('{}' when anomaly-rules is unset)."
     value: "${{ steps.anomalies.outputs.anomalies-json || '{}' }}"
+  receipt-status:
+    description: "Recomputed VerificationReceipt status: verified | incomplete | tampered (receipt mode)."
+    value: ${{ steps.receipt.outputs.receipt-status || '' }}
+  receipt-reason:
+    description: "Short reason for the recomputed receipt status (receipt mode)."
+    value: ${{ steps.receipt.outputs.receipt-reason || '' }}
+  receipt-invariant-id:
+    description: "Invariant id used for evaluation (receipt mode)."
+    value: ${{ steps.receipt.outputs.receipt-invariant-id || '' }}
 
 runs:
   using: "composite"
   steps:
+    # Mask before any later step can accidentally print environment/configuration
+    # containing the customer-provided credential.
+    - name: Mask cloud API key
+      if: ${{ inputs.cloud-api-key != '' }}
+      shell: bash
+      env:
+        DPROV_CLOUD_API_KEY: ${{ inputs.cloud-api-key }}
+      run: |
+        python - <<'PY'
+        import os
+        key = os.environ.get("DPROV_CLOUD_API_KEY", "")
+        if key:
+            # Escape GitHub workflow-command control characters before passing
+            # secret material to the runner's command parser.
+            escaped = key.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::add-mask::{escaped}")
+        PY
+
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
 
     - name: Install dprovenancekit
+      if: ${{ inputs.gate-mode != 'receipt' }}
       shell: bash
-      run: python -m pip install --disable-pip-version-check "${{ inputs.install-spec }}"
+      env:
+        DPROV_INSTALL_SPEC: ${{ inputs.install-spec }}
+      run: python -m pip install --disable-pip-version-check "$DPROV_INSTALL_SPEC"
 
     - name: Run regression gate
       id: gate
+      if: ${{ inputs.gate-mode != 'receipt' }}
       shell: bash
-      run: python "${{ github.action_path }}/run_gate.py"
+      run: |
+        if [ -z "$DPROV_DB" ]; then
+          echo "::error title=DProvenanceKit::db-path is required when gate-mode=path"
+          exit 2
+        fi
+        python "$GITHUB_ACTION_PATH/run_gate.py"
       env:
         DPROV_DB: ${{ inputs.db-path }}
         DPROV_GOLDEN_DB: ${{ inputs.golden-db || inputs.db-path }}
@@ -164,33 +227,62 @@ runs:
 
     - name: Run anomaly rules
       id: anomalies
-      if: ${{ inputs.anomaly-rules != '' }}
+      if: ${{ inputs.gate-mode != 'receipt' && inputs.anomaly-rules != '' }}
       shell: bash
-      run: python "${{ github.action_path }}/run_anomalies.py"
+      run: python "$GITHUB_ACTION_PATH/run_anomalies.py"
       env:
         DPROV_DB: ${{ inputs.db-path }}
         DPROV_CANDIDATE: ${{ inputs.candidate-run-id }}
         DPROV_CANDIDATE_CONTEXT: ${{ inputs.candidate-context }}
         DPROV_ANOMALY_RULES: ${{ inputs.anomaly-rules }}
 
-    - name: Comment on pull request
-      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+    - name: Run Verification Receipt gate
+      id: receipt
+      if: ${{ inputs.gate-mode == 'receipt' }}
       shell: bash
-      run: python "${{ github.action_path }}/pr_comment.py"
+      run: python "$GITHUB_ACTION_PATH/receipt_gate.py"
+      env:
+        DPROV_RECEIPT_PATH: ${{ inputs.receipt-path }}
+        DPROV_INVARIANT_PATH: ${{ inputs.invariant-path }}
+        DPROV_FAIL_ON_RECEIPT_STATUSES: ${{ inputs.fail-on-receipt-statuses }}
+
+    - name: Comment on pull request (path gate)
+      if: ${{ inputs.gate-mode != 'receipt' && inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      run: python "$GITHUB_ACTION_PATH/pr_comment.py"
       env:
         DPROV_REPORT_JSON: ${{ steps.gate.outputs.report-json }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
 
-    - name: Enforce gate
-      if: ${{ inputs.fail-on-regression == 'true' && steps.gate.outputs.passed != 'true' }}
+    - name: Comment on pull request (receipt gate)
+      if: ${{ inputs.gate-mode == 'receipt' && inputs.comment == 'true' && github.event_name == 'pull_request' }}
       shell: bash
+      run: python "$GITHUB_ACTION_PATH/receipt_pr_comment.py"
+      env:
+        DPROV_REPORT_JSON: ${{ steps.receipt.outputs.report-json }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+
+    - name: Enforce gate
+      if: ${{ inputs.gate-mode != 'receipt' && inputs.fail-on-regression == 'true' && steps.gate.outputs.passed != 'true' }}
+      shell: bash
+      env:
+        DPROV_REGRESSION_LEVEL: ${{ steps.gate.outputs.regression-level }}
       run: |
-        echo "::error title=DProvenanceKit::Regression gate failed (severity: ${{ steps.gate.outputs.regression-level }})"
+        echo "::error title=DProvenanceKit::Regression gate failed (severity: ${DPROV_REGRESSION_LEVEL:-unknown})"
+        exit 1
+
+    - name: Enforce Verification Receipt gate
+      if: ${{ inputs.gate-mode == 'receipt' && inputs.fail-on-receipt == 'true' && steps.receipt.outputs.passed != 'true' }}
+      shell: bash
+      env:
+        DPROV_RECEIPT_STATUS: ${{ steps.receipt.outputs.receipt-status }}
+      run: |
+        echo "::error title=DProvenanceKit::Verification Receipt gate failed (status: ${DPROV_RECEIPT_STATUS:-unknown})"
         exit 1
 
     - name: Upload artifacts
-      if: ${{ always() && inputs.upload-trace-database == 'true' }}
-      uses: actions/upload-artifact@v4
+      if: ${{ always() && inputs.gate-mode != 'receipt' && inputs.upload-trace-database == 'true' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: dprovenancekit-reproduction
         path: |
@@ -199,9 +291,10 @@ runs:
         if-no-files-found: ignore
 
     - name: Enforce anomaly rules
-      if: ${{ inputs.fail-on-anomaly == 'true' && steps.anomalies.outputs.anomaly-count != '' && steps.anomalies.outputs.anomaly-count != '0' }}
+      if: ${{ inputs.gate-mode != 'receipt' && inputs.fail-on-anomaly == 'true' && steps.anomalies.outputs.anomaly-count != '' && steps.anomalies.outputs.anomaly-count != '0' }}
       shell: bash
+      env:
+        DPROV_ANOMALY_COUNT: ${{ steps.anomalies.outputs.anomaly-count }}
       run: |
-        echo "::error title=DProvenanceKit::${{ steps.anomalies.outputs.anomaly-count }} anomaly rule(s) fired"
+        echo "::error title=DProvenanceKit::${DPROV_ANOMALY_COUNT} anomaly rule(s) fired"
         exit 1
-
